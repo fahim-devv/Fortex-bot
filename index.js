@@ -1,15 +1,20 @@
 require("dotenv").config();
+
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 const {
-  Client, GatewayIntentBits, REST, Routes,
-  SlashCommandBuilder
+  Client,
+  GatewayIntentBits,
+  REST,
+  Routes,
+  SlashCommandBuilder,
+  PermissionFlagsBits
 } = require("discord.js");
 
-const required = ["DISCORD_TOKEN", "CLIENT_ID", "DASHBOARD_PASSWORD"];
-for (const key of required) {
+const REQUIRED = ["DISCORD_TOKEN", "CLIENT_ID", "DASHBOARD_PASSWORD"];
+for (const key of REQUIRED) {
   if (!process.env[key]) {
     console.error(`Missing ${key}. Add it to your hosting environment variables.`);
     process.exit(1);
@@ -18,213 +23,1210 @@ for (const key of required) {
 
 const DATA_DIR = path.join(__dirname, "data");
 const COMMANDS_FILE = path.join(DATA_DIR, "commands.json");
+const LOG_FILE = path.join(DATA_DIR, "activity.json");
 fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(COMMANDS_FILE)) fs.writeFileSync(COMMANDS_FILE, "[]");
+if (!fs.existsSync(LOG_FILE)) fs.writeFileSync(LOG_FILE, "[]");
+
+function loadJson(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); }
+  catch { return fallback; }
+}
+
+function saveJson(file, value) {
+  fs.writeFileSync(file, JSON.stringify(value, null, 2));
+}
 
 function loadCommands() {
-  try { return JSON.parse(fs.readFileSync(COMMANDS_FILE, "utf8")); }
-  catch { return []; }
-}
-function saveCommands(commands) {
-  fs.writeFileSync(COMMANDS_FILE, JSON.stringify(commands, null, 2));
+  const value = loadJson(COMMANDS_FILE, []);
+  return Array.isArray(value) ? value : [];
 }
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+function saveCommands(commands) {
+  saveJson(COMMANDS_FILE, commands);
+}
+
+function addLog(entry) {
+  const logs = loadJson(LOG_FILE, []);
+  logs.unshift({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    time: new Date().toISOString(),
+    ...entry
+  });
+  saveJson(LOG_FILE, logs.slice(0, 500));
+}
+
+function safeError(error) {
+  return String(error?.message || error || "Unknown error").slice(0, 500);
+}
+
+const client = new Client({
+  intents: [GatewayIntentBits.Guilds]
+});
+
 const app = express();
 app.use(express.json({ limit: "40kb" }));
 
-// Simple password-protected dashboard. Use HTTPS on your hosting provider.
 function requireDashboardAuth(req, res, next) {
-  const supplied = req.get("x-dashboard-password") || req.query.password;
-  if (supplied !== process.env.DASHBOARD_PASSWORD) {
-    return res.status(401).json({ error: "Unauthorized. Check dashboard password." });
+  const supplied = req.get("x-dashboard-password");
+
+  if (!supplied || supplied !== process.env.DASHBOARD_PASSWORD) {
+    return res.status(401).json({
+      error: "Unauthorized. Check dashboard password."
+    });
   }
+
   next();
 }
 
-app.get("/", (_req, res) => res.type("html").send(DASHBOARD_HTML));
+app.get("/", (_req, res) =>
+  res.type("html").send(DASHBOARD_HTML)
+);
+
 app.get("/api/status", requireDashboardAuth, (_req, res) => {
   res.json({
     botReady: client.isReady(),
     botTag: client.user?.tag || null,
+    guildCount: client.guilds.cache.size,
     commands: loadCommands()
   });
 });
 
+app.get("/api/guilds", requireDashboardAuth, (_req, res) => {
+  const guilds = [...client.guilds.cache.values()]
+    .map(g => ({
+      id: g.id,
+      name: g.name,
+      memberCount: g.memberCount ?? null,
+      ownerId: g.ownerId,
+      icon: g.iconURL({ size: 64 })
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  res.json({ guilds });
+});
+
+app.get("/api/logs", requireDashboardAuth, (_req, res) => {
+  const logs = loadJson(LOG_FILE, []);
+  res.json({
+    logs: Array.isArray(logs) ? logs.slice(0, 150) : []
+  });
+});
+
 function validName(name) {
-  return typeof name === "string" && /^[a-z0-9_-]{1,32}$/.test(name);
+  return typeof name === "string" &&
+    /^[a-z0-9_-]{1,32}$/.test(name);
 }
+
 function validDescription(description) {
-  return typeof description === "string" && description.trim().length >= 1 &&
+  return typeof description === "string" &&
+    description.trim().length >= 1 &&
     description.trim().length <= 100;
 }
 
-// Command types:
-// response = safe text response
-// code = owner-written JavaScript expression that must return a string.
-// Code runs in a restricted VM context with a timeout. Do not expose dashboard access.
 app.post("/api/commands", requireDashboardAuth, async (req, res) => {
   const { name, description, type, response, code } = req.body || {};
+
   if (!validName(name) || !validDescription(description)) {
-    return res.status(400).json({ error: "Use a lowercase command name (1-32 chars) and description (1-100 chars)." });
+    return res.status(400).json({
+      error: "Use a lowercase command name (1-32 chars) and description (1-100 chars)."
+    });
   }
+
+  if (BUILTIN_NAMES.has(name)) {
+    return res.status(400).json({
+      error: "That name is reserved for a built-in Fortex command."
+    });
+  }
+
   if (!["response", "code"].includes(type)) {
-    return res.status(400).json({ error: "Type must be response or code." });
+    return res.status(400).json({
+      error: "Type must be response or code."
+    });
   }
-  if (type === "response" && (typeof response !== "string" || !response.trim() || response.length > 1800)) {
-    return res.status(400).json({ error: "Response must be 1-1800 characters." });
+
+  if (type === "response" &&
+      (typeof response !== "string" || !response.trim() || response.length > 1800)) {
+    return res.status(400).json({
+      error: "Response must be 1-1800 characters."
+    });
   }
-  if (type === "code" && (typeof code !== "string" || !code.trim() || code.length > 3000)) {
-    return res.status(400).json({ error: "Code must be 1-3000 characters." });
+
+  if (type === "code" &&
+      (typeof code !== "string" || !code.trim() || code.length > 3000)) {
+    return res.status(400).json({
+      error: "Code must be 1-3000 characters."
+    });
   }
 
   const commands = loadCommands();
   const existing = commands.findIndex(c => c.name === name);
-  const item = { name, description: description.trim(), type,
+
+  const item = {
+    name,
+    description: description.trim(),
+    type,
     response: type === "response" ? response : "",
-    code: type === "code" ? code : "" };
+    code: type === "code" ? code : "",
+    updatedAt: new Date().toISOString()
+  };
+
   if (existing >= 0) commands[existing] = item;
   else commands.push(item);
+
   saveCommands(commands);
+
   try {
     await registerCommands();
-    res.json({ ok: true, message: "Command saved and registered. It may take a short time to appear in Discord." });
-  } catch (err) {
-    console.error("Command registration failed:", err);
-    res.status(500).json({ error: "Saved, but registration failed: " + err.message });
+
+    addLog({
+      kind: "dashboard",
+      action: existing >= 0
+        ? "custom-command-updated"
+        : "custom-command-created",
+      command: name,
+      code: type === "code" ? code : null,
+      status: "success"
+    });
+
+    res.json({
+      ok: true,
+      message: "Command saved and registered. It may take a short time to appear in Discord."
+    });
+  } catch (error) {
+    addLog({
+      kind: "dashboard",
+      action: "command-registration-failed",
+      command: name,
+      status: "error",
+      error: safeError(error)
+    });
+
+    res.status(500).json({
+      error: "Saved, but registration failed: " + safeError(error)
+    });
   }
 });
 
 app.delete("/api/commands/:name", requireDashboardAuth, async (req, res) => {
-  const commands = loadCommands().filter(c => c.name !== req.params.name);
+  const name = req.params.name;
+  const commands = loadCommands().filter(c => c.name !== name);
+
+  if (commands.length === loadCommands().length) {
+    return res.status(404).json({
+      error: "Custom command not found."
+    });
+  }
+
   saveCommands(commands);
+
   try {
     await registerCommands();
-    res.json({ ok: true, message: "Command deleted and Discord commands refreshed." });
-  } catch (err) {
-    res.status(500).json({ error: "Deleted locally, but Discord refresh failed: " + err.message });
+
+    addLog({
+      kind: "dashboard",
+      action: "custom-command-deleted",
+      command: name,
+      status: "success"
+    });
+
+    res.json({
+      ok: true,
+      message: "Command deleted and Discord commands refreshed."
+    });
+  } catch (error) {
+    addLog({
+      kind: "dashboard",
+      action: "command-delete-registration-failed",
+      command: name,
+      status: "error",
+      error: safeError(error)
+    });
+
+    res.status(500).json({
+      error: "Deleted locally, but Discord refresh failed: " + safeError(error)
+    });
   }
 });
 
+const BUILTIN_NAMES = new Set([
+  "ask", "ban", "unban", "kick", "timeout", "untimeout",
+  "purge", "userinfo", "serverinfo", "ping", "help"
+]);
+
 function buildSlashCommands() {
-  const builtins = [
-    new SlashCommandBuilder().setName("ask")
-      .setDescription("Ask the AI a question")
-      .addStringOption(o => o.setName("question").setDescription("Your question").setRequired(true))
+  const commands = [
+    new SlashCommandBuilder().setName("ask").setDescription("Ask Fortex AI a question")
+      .addStringOption(o => o.setName("question").setDescription("Your question").setRequired(true)),
+
+    new SlashCommandBuilder().setName("ban").setDescription("Ban a member from this server")
+      .addUserOption(o => o.setName("user").setDescription("Member to ban").setRequired(true))
+      .addStringOption(o => o.setName("reason").setDescription("Reason for the ban").setMaxLength(400).setRequired(false)),
+
+    new SlashCommandBuilder().setName("unban").setDescription("Unban a user by Discord ID")
+      .addStringOption(o => o.setName("userid").setDescription("User ID to unban").setRequired(true))
+      .addStringOption(o => o.setName("reason").setDescription("Reason for the unban").setMaxLength(400).setRequired(false)),
+
+    new SlashCommandBuilder().setName("kick").setDescription("Kick a member from this server")
+      .addUserOption(o => o.setName("user").setDescription("Member to kick").setRequired(true))
+      .addStringOption(o => o.setName("reason").setDescription("Reason for the kick").setMaxLength(400).setRequired(false)),
+
+    new SlashCommandBuilder().setName("timeout").setDescription("Timeout a member")
+      .addUserOption(o => o.setName("user").setDescription("Member to timeout").setRequired(true))
+      .addIntegerOption(o => o.setName("minutes").setDescription("Duration in minutes (1-40320)").setMinValue(1).setMaxValue(40320).setRequired(true))
+      .addStringOption(o => o.setName("reason").setDescription("Reason").setMaxLength(400).setRequired(false)),
+
+    new SlashCommandBuilder().setName("untimeout").setDescription("Remove a member's timeout")
+      .addUserOption(o => o.setName("user").setDescription("Member to untimeout").setRequired(true))
+      .addStringOption(o => o.setName("reason").setDescription("Reason").setMaxLength(400).setRequired(false)),
+
+    new SlashCommandBuilder().setName("purge").setDescription("Delete recent messages (up to 100)")
+      .addIntegerOption(o => o.setName("amount").setDescription("Number of messages (1-100)").setMinValue(1).setMaxValue(100).setRequired(true)),
+
+    new SlashCommandBuilder().setName("userinfo").setDescription("Show information about a server member")
+      .addUserOption(o => o.setName("user").setDescription("User to inspect").setRequired(false)),
+
+    new SlashCommandBuilder().setName("serverinfo").setDescription("Show information about this server"),
+    new SlashCommandBuilder().setName("ping").setDescription("Check Fortex latency"),
+    new SlashCommandBuilder().setName("help").setDescription("Show Fortex commands")
   ];
-  const custom = loadCommands().map(c =>
-    new SlashCommandBuilder().setName(c.name).setDescription(c.description)
-  );
-  return [...builtins, ...custom].map(c => c.toJSON());
+
+  const custom = loadCommands().map(c => {
+    const builder = new SlashCommandBuilder()
+      .setName(c.name)
+      .setDescription(c.description);
+
+    if (c.type === "code") {
+      builder.addStringOption(o =>
+        o.setName("text")
+          .setDescription("Optional text input")
+          .setRequired(false)
+          .setMaxLength(1000)
+      );
+    }
+
+    return builder;
+  });
+
+  return [...commands, ...custom].map(c => c.toJSON());
 }
 
 let registering = false;
+
 async function registerCommands() {
   if (registering) return;
   registering = true;
+
   try {
-    const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN);
-    await rest.put(Routes.applicationCommands(process.env.CLIENT_ID), {
-      body: buildSlashCommands()
-    });
-  } finally { registering = false; }
+    const rest = new REST({ version: "10" })
+      .setToken(process.env.DISCORD_TOKEN);
+
+    await rest.put(
+      Routes.applicationCommands(process.env.CLIENT_ID),
+      { body: buildSlashCommands() }
+    );
+  } finally {
+    registering = false;
+  }
 }
 
 async function askGemini(question) {
-  if (!process.env.GEMINI_API_KEY) return "AI is not configured yet. Add GEMINI_API_KEY in hosting environment variables.";
+  if (!process.env.GEMINI_API_KEY) {
+    return "AI is not configured. Add GEMINI_API_KEY in Render Environment.";
+  }
+
   const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+  const url =
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
   const response = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY },
-    body: JSON.stringify({ contents: [{ parts: [{ text: question }] }] })
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": process.env.GEMINI_API_KEY
+    },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: question }] }]
+    })
   });
+
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error?.message || "Gemini API request failed");
-  return (data.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("") || "I couldn't generate a reply.";
+
+  if (!response.ok) {
+    throw new Error(data.error?.message || "Gemini API request failed");
+  }
+
+  return (data.candidates?.[0]?.content?.parts || [])
+    .map(p => p.text || "")
+    .join("") || "I couldn't generate a reply.";
 }
 
+// IMPORTANT: Node's vm module is not a hardened security sandbox.
+// Only give dashboard access to yourself; never expose it to untrusted users.
 function runCustomCode(source, input) {
-  // This is a convenience restriction, NOT a hardened security sandbox.
-  // Only the bot owner should be allowed to use the dashboard.
   const sandbox = Object.create(null);
-  sandbox.input = Object.freeze({ user: input.user, text: input.text });
+
+  sandbox.input = Object.freeze({
+    user: input.user,
+    userId: input.userId,
+    text: input.text,
+    guildId: input.guildId,
+    channelId: input.channelId
+  });
+
   sandbox.result = "";
-  const wrapped = `"use strict"; result = (function(input) { ${source}\n})(input);`;
+
+  const wrapped =
+    `"use strict"; result = (function(input) { ${source}\n})(input);`;
+
   vm.runInNewContext(wrapped, sandbox, {
     timeout: 500,
-    contextCodeGeneration: { strings: false, wasm: false }
+    contextCodeGeneration: {
+      strings: false,
+      wasm: false
+    }
   });
-  if (typeof sandbox.result !== "string") throw new Error("Your code must return a string.");
+
+  if (typeof sandbox.result !== "string") {
+    throw new Error("Your code must return a string.");
+  }
+
   return sandbox.result.slice(0, 1800);
+}
+
+function hasPermission(interaction, permission) {
+  return Boolean(interaction.memberPermissions?.has(permission));
+}
+
+function requireGuild(interaction) {
+  return interaction.inGuild() && interaction.guild;
+}
+
+async function handleInteraction(interaction) {
+  const name = interaction.commandName;
+  const guild = interaction.guild;
+  const userTag = interaction.user.tag;
+
+  const baseLog = {
+    kind: "command",
+    command: name,
+    user: userTag,
+    userId: interaction.user.id,
+    guild: guild?.name || "DM",
+    guildId: guild?.id || null,
+    channelId: interaction.channelId
+  };
+
+  await interaction.deferReply({
+    ephemeral: [
+      "ban", "unban", "kick",
+      "timeout", "untimeout", "purge"
+    ].includes(name)
+  });
+
+  try {
+    if (name === "ping") {
+      return interaction.editReply(
+        `Pong! 🏓 ${client.ws.ping}ms`
+      );
+    }
+
+    if (name === "help") {
+      return interaction.editReply([
+        "**Fortex commands**",
+        "`/ask` `/ping` `/help`",
+        "`/ban` `/unban` `/kick`",
+        "`/timeout` `/untimeout` `/purge`",
+        "`/userinfo` `/serverinfo`",
+        "Custom commands created in the Fortex Dashboard are also available."
+      ].join("\n"));
+    }
+
+    if (name === "ask") {
+      const answer = await askGemini(
+        interaction.options.getString("question", true)
+      );
+
+      addLog({
+        ...baseLog,
+        status: "success",
+        result: "AI reply generated"
+      });
+
+      return interaction.editReply(answer.slice(0, 1900));
+    }
+
+    if (name === "ban") {
+      if (!requireGuild(interaction)) {
+        return interaction.editReply("This command only works in a server.");
+      }
+
+      if (!hasPermission(interaction, PermissionFlagsBits.BanMembers)) {
+        return interaction.editReply("You need the **Ban Members** permission.");
+      }
+
+      const target = interaction.options.getUser("user", true);
+      const reason =
+        interaction.options.getString("reason") || `Banned by ${userTag}`;
+
+      await interaction.guild.members.ban(target.id, { reason });
+
+      addLog({
+        ...baseLog,
+        status: "success",
+        target: `${target.tag} (${target.id})`,
+        reason,
+        action: "member banned"
+      });
+
+      return interaction.editReply(
+        `🔨 **${target.tag}** has been banned.\nReason: ${reason}`
+      );
+    }
+
+    if (name === "unban") {
+      if (!requireGuild(interaction)) {
+        return interaction.editReply("This command only works in a server.");
+      }
+
+      if (!hasPermission(interaction, PermissionFlagsBits.BanMembers)) {
+        return interaction.editReply("You need the **Ban Members** permission.");
+      }
+
+      const userId = interaction.options.getString("userid", true);
+
+      if (!/^\d{17,20}$/.test(userId)) {
+        return interaction.editReply("Please enter a valid Discord user ID.");
+      }
+
+      const reason =
+        interaction.options.getString("reason") || `Unbanned by ${userTag}`;
+
+      await interaction.guild.bans.remove(userId, reason);
+
+      addLog({
+        ...baseLog,
+        status: "success",
+        targetId: userId,
+        reason,
+        action: "user unbanned"
+      });
+
+      return interaction.editReply(
+        `✅ User **${userId}** has been unbanned.`
+      );
+    }
+
+    if (name === "kick") {
+      if (!requireGuild(interaction)) {
+        return interaction.editReply("This command only works in a server.");
+      }
+
+      if (!hasPermission(interaction, PermissionFlagsBits.KickMembers)) {
+        return interaction.editReply("You need the **Kick Members** permission.");
+      }
+
+      const target = interaction.options.getMember("user");
+      const targetUser = interaction.options.getUser("user", true);
+
+      if (!target) {
+        return interaction.editReply("That user is not a member of this server.");
+      }
+
+      const reason =
+        interaction.options.getString("reason") || `Kicked by ${userTag}`;
+
+      await target.kick(reason);
+
+      addLog({
+        ...baseLog,
+        status: "success",
+        target: `${targetUser.tag} (${targetUser.id})`,
+        reason,
+        action: "member kicked"
+      });
+
+      return interaction.editReply(
+        `👢 **${targetUser.tag}** has been kicked.\nReason: ${reason}`
+      );
+    }
+
+    if (name === "timeout") {
+      if (!requireGuild(interaction)) {
+        return interaction.editReply("This command only works in a server.");
+      }
+
+      if (!hasPermission(interaction, PermissionFlagsBits.ModerateMembers)) {
+        return interaction.editReply("You need the **Moderate Members** permission.");
+      }
+
+      const member = interaction.options.getMember("user");
+      const targetUser = interaction.options.getUser("user", true);
+
+      if (!member) {
+        return interaction.editReply("That user is not a member of this server.");
+      }
+
+      const minutes = interaction.options.getInteger("minutes", true);
+      const reason =
+        interaction.options.getString("reason") || `Timed out by ${userTag}`;
+
+      await member.timeout(minutes * 60 * 1000, reason);
+
+      addLog({
+        ...baseLog,
+        status: "success",
+        target: `${targetUser.tag} (${targetUser.id})`,
+        reason,
+        action: "member timed out",
+        durationMinutes: minutes
+      });
+
+      return interaction.editReply(
+        `🔇 **${targetUser.tag}** timed out for ${minutes} minute(s).`
+      );
+    }
+
+    if (name === "untimeout") {
+      if (!requireGuild(interaction)) {
+        return interaction.editReply("This command only works in a server.");
+      }
+
+      if (!hasPermission(interaction, PermissionFlagsBits.ModerateMembers)) {
+        return interaction.editReply("You need the **Moderate Members** permission.");
+      }
+
+      const member = interaction.options.getMember("user");
+      const targetUser = interaction.options.getUser("user", true);
+
+      if (!member) {
+        return interaction.editReply("That user is not a member of this server.");
+      }
+
+      const reason =
+        interaction.options.getString("reason") || `Timeout removed by ${userTag}`;
+
+      await member.timeout(null, reason);
+
+      addLog({
+        ...baseLog,
+        status: "success",
+        target: `${targetUser.tag} (${targetUser.id})`,
+        reason,
+        action: "timeout removed"
+      });
+
+      return interaction.editReply(
+        `🔊 Timeout removed for **${targetUser.tag}**.`
+      );
+    }
+
+    if (name === "purge") {
+      if (!requireGuild(interaction)) {
+        return interaction.editReply("This command only works in a server.");
+      }
+
+      if (!hasPermission(interaction, PermissionFlagsBits.ManageMessages)) {
+        return interaction.editReply("You need the **Manage Messages** permission.");
+      }
+
+      const amount = interaction.options.getInteger("amount", true);
+      const deleted = await interaction.channel.bulkDelete(amount, true);
+
+      addLog({
+        ...baseLog,
+        status: "success",
+        action: "messages purged",
+        requested: amount,
+        deleted: deleted.size
+      });
+
+      return interaction.editReply(
+        `🧹 Deleted ${deleted.size} message(s). Messages older than 14 days cannot be bulk deleted.`
+      );
+    }
+
+    if (name === "userinfo") {
+      const target =
+        interaction.options.getUser("user") || interaction.user;
+
+      const member = guild
+        ? await guild.members.fetch(target.id).catch(() => null)
+        : null;
+
+      const joined = member?.joinedAt
+        ? `<t:${Math.floor(member.joinedAt.getTime() / 1000)}:R>`
+        : "Unknown";
+
+      addLog({
+        ...baseLog,
+        status: "success",
+        action: "user info viewed",
+        targetId: target.id
+      });
+
+      return interaction.editReply(
+        `**User:** ${target.tag}\n**ID:** ${target.id}\n**Created:** <t:${Math.floor(target.createdAt.getTime() / 1000)}:R>\n**Joined:** ${joined}`
+      );
+    }
+
+    if (name === "serverinfo") {
+      if (!guild) {
+        return interaction.editReply("This command only works in a server.");
+      }
+
+      addLog({
+        ...baseLog,
+        status: "success",
+        action: "server info viewed"
+      });
+
+      return interaction.editReply(
+        `**${guild.name}**\n**Server ID:** ${guild.id}\n**Members:** ${guild.memberCount}\n**Owner ID:** ${guild.ownerId}\n**Created:** <t:${Math.floor(guild.createdTimestamp / 1000)}:R>`
+      );
+    }
+
+    const custom = loadCommands().find(c => c.name === name);
+
+    if (!custom) {
+      return interaction.editReply(
+        "Command not found. Refresh commands from the dashboard."
+      );
+    }
+
+    if (custom.type === "response") {
+      addLog({
+        ...baseLog,
+        status: "success",
+        action: "custom response command",
+        result: custom.response
+      });
+
+      return interaction.editReply(custom.response.slice(0, 1900));
+    }
+
+    const source = custom.code;
+
+    const answer = runCustomCode(source, {
+      user: interaction.user.username,
+      userId: interaction.user.id,
+      text: interaction.options.getString("text") || "",
+      guildId: interaction.guildId || "",
+      channelId: interaction.channelId || ""
+    });
+
+    addLog({
+      ...baseLog,
+      status: "success",
+      action: "custom JavaScript executed",
+      code: source,
+      result: answer
+    });
+
+    return interaction.editReply(
+      answer || "The custom command returned an empty reply."
+    );
+
+  } catch (error) {
+    addLog({
+      ...baseLog,
+      status: "error",
+      error: safeError(error)
+    });
+
+    console.error(`Command /${name} failed:`, error);
+
+    return interaction.editReply(
+      `Command failed: ${safeError(error)}`.slice(0, 1900)
+    );
+  }
 }
 
 client.on("interactionCreate", async interaction => {
   if (!interaction.isChatInputCommand()) return;
-  await interaction.deferReply();
-  try {
-    if (interaction.commandName === "ask") {
-      const question = interaction.options.getString("question", true);
-      const answer = await askGemini(question);
-      return interaction.editReply(answer.slice(0, 1900));
-    }
-    const command = loadCommands().find(c => c.name === interaction.commandName);
-    if (!command) return interaction.editReply("This command no longer exists. Refresh commands from the dashboard.");
-    if (command.type === "response") return interaction.editReply(command.response.slice(0, 1900));
-    const answer = runCustomCode(command.code, {
-      user: interaction.user.username,
-      text: ""
-    });
-    return interaction.editReply(answer || "The custom command returned an empty reply.");
-  } catch (err) {
-    console.error(err);
-    return interaction.editReply("Sorry, something went wrong while running that command.");
-  }
+  await handleInteraction(interaction);
+});
+
+client.on("guildCreate", guild => {
+  addLog({
+    kind: "server",
+    action: "bot-added-to-server",
+    guild: guild.name,
+    guildId: guild.id,
+    status: "success"
+  });
+});
+
+client.on("guildDelete", guild => {
+  addLog({
+    kind: "server",
+    action: "bot-removed-from-server",
+    guild: guild.name,
+    guildId: guild.id,
+    status: "info"
+  });
 });
 
 client.once("ready", async () => {
   console.log(`Logged in as ${client.user.tag}`);
-  try { await registerCommands(); console.log("Slash commands registered."); }
-  catch (err) { console.error("Initial command registration failed:", err); }
+
+  addLog({
+    kind: "system",
+    action: "bot-started",
+    bot: client.user.tag,
+    status: "success"
+  });
+
+  try {
+    await registerCommands();
+
+    console.log("Slash commands registered.");
+
+    addLog({
+      kind: "system",
+      action: "slash-commands-registered",
+      status: "success"
+    });
+
+  } catch (error) {
+    console.error("Initial command registration failed:", error);
+
+    addLog({
+      kind: "system",
+      action: "slash-command-registration-failed",
+      status: "error",
+      error: safeError(error)
+    });
+  }
+});
+
+client.on("error", error => {
+  console.error("Discord client error:", error);
+
+  addLog({
+    kind: "system",
+    action: "discord-client-error",
+    status: "error",
+    error: safeError(error)
+  });
 });
 
 const PORT = Number(process.env.PORT || 3000);
-app.listen(PORT, () => console.log(`Dashboard listening on port ${PORT}`));
-client.login(process.env.DISCORD_TOKEN);
+
+app.listen(PORT, () => {
+  console.log(`Dashboard listening on port ${PORT}`);
+});
+
+client.login(process.env.DISCORD_TOKEN).catch(error => {
+  console.error("Discord login failed:", error);
+
+  addLog({
+    kind: "system",
+    action: "discord-login-failed",
+    status: "error",
+    error: safeError(error)
+  });
+});
 
 const DASHBOARD_HTML = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Flexi AI Dashboard</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fortex Bot Dashboard</title>
+
 <style>
-*{box-sizing:border-box}body{margin:0;background:#0b1020;color:#e8ecf8;font:15px system-ui}
-main{max-width:900px;margin:35px auto;padding:20px}.card{background:#141c31;border:1px solid #283451;border-radius:16px;padding:20px;margin:16px 0}
-h1{margin:0 0 6px}p,.muted{color:#aab5cf}label{display:block;margin:12px 0 6px}
+*{box-sizing:border-box}
+body{margin:0;background:#0b1020;color:#e8ecf8;font:15px system-ui}
+main{max-width:1050px;margin:28px auto;padding:16px}
+.card{background:#141c31;border:1px solid #283451;border-radius:16px;padding:18px;margin:14px 0}
+h1{margin:0 0 6px}
+h2{margin-top:0}
+p,.muted,small{color:#aab5cf}
+label{display:block;margin:12px 0 6px}
 input,textarea,select{width:100%;padding:12px;border-radius:9px;border:1px solid #354464;background:#0d1528;color:#fff}
-textarea{min-height:120px;font-family:ui-monospace,monospace}button{background:#7c5cff;color:white;border:0;border-radius:9px;padding:11px 16px;cursor:pointer;margin:8px 6px 0 0}
-button.danger{background:#b83b55}.row{display:flex;gap:12px;flex-wrap:wrap}.row>*{flex:1;min-width:180px}
-.item{border-top:1px solid #283451;padding:12px 0}.pill{color:#9ce6b1}.status{font-weight:700}
-small{color:#aab5cf}pre{white-space:pre-wrap;background:#0d1528;padding:12px;border-radius:9px}
-</style></head><body><main>
-<h1>⚡ Flexi AI Dashboard</h1><p>Manage slash commands for your Discord bot.</p>
-<div class="card"><label>Dashboard password</label><input id="password" type="password" placeholder="Your DASHBOARD_PASSWORD">
-<button onclick="loadStatus()">Connect dashboard</button><span id="status" class="status muted">Not connected</span></div>
-<div class="card"><h2>Create / Edit Command</h2>
-<div class="row"><div><label>Command name</label><input id="name" placeholder="hello"></div><div><label>Description</label><input id="description" maxlength="100" placeholder="Say hello"></div></div>
-<label>Command type</label><select id="type" onchange="toggleType()"><option value="response">Ready-made response</option><option value="code">Custom JavaScript code</option></select>
-<div id="responseBox"><label>Reply text</label><textarea id="response" placeholder="Hello from Flexi AI!"></textarea></div>
-<div id="codeBox" style="display:none"><label>JavaScript handler body</label><textarea id="code" placeholder='return "Hello " + input.user + "!";'></textarea>
-<small>Available: input.user. Your code must return a string. Do not use require, process, network, or secrets. Only trusted bot owners should access this dashboard.</small></div>
-<button onclick="saveCommand()">Save & Register Command</button><span id="message" class="muted"></span>
+textarea{min-height:125px;font-family:ui-monospace,monospace}
+button{background:#7c5cff;color:white;border:0;border-radius:9px;padding:10px 15px;cursor:pointer;margin:8px 6px 0 0}
+button.danger{background:#b83b55}
+.row{display:flex;gap:12px;flex-wrap:wrap}
+.row>*{flex:1;min-width:190px}
+.item{border-top:1px solid #283451;padding:12px 0;overflow-wrap:anywhere}
+.pill{color:#9ce6b1}
+.status{font-weight:700}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1528;padding:12px;border-radius:9px;max-height:260px;overflow:auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.stat{background:#0d1528;padding:14px;border-radius:10px}
+.bad{color:#ff9cae}
+.good{color:#9ce6b1}
+.tiny{font-size:12px}
+</style>
+</head>
+
+<body>
+<main>
+
+<h1>⚡ Fortex Control Center</h1>
+<p>Manage commands, connected servers and activity history.</p>
+
+<div class="card">
+<label>Dashboard password</label>
+<input id="password" type="password" placeholder="Your DASHBOARD_PASSWORD">
+<button onclick="connect()">Connect dashboard</button>
+<span id="status" class="status muted">Not connected</span>
 </div>
-<div class="card"><h2>Commands</h2><div id="commands" class="muted">Connect to load commands.</div></div>
-<div class="card"><h2>Bot status</h2><div id="botstatus" class="muted">Not connected</div></div>
-</main><script>
-const $=id=>document.getElementById(id);
-function headers(){return {'Content-Type':'application/json','x-dashboard-password':$('password').value}}
-function toggleType(){const code=$('type').value==='code';$('codeBox').style.display=code?'block':'none';$('responseBox').style.display=code?'none':'block'}
-async function api(url,options={}){const r=await fetch(url,{...options,headers:{...headers(),...(options.headers||{})}});const d=await r.json();if(!r.ok)throw new Error(d.error||'Request failed');return d}
-async function loadStatus(){try{const d=await api('/api/status');$('status').textContent='Connected';$('status').className='status pill';$('botstatus').textContent=d.botReady?'Online as '+d.botTag:'Bot is starting / offline';render(d.commands)}catch(e){$('status').textContent=e.message}}
-function render(items){$('commands').innerHTML='';if(!items.length){$('commands').textContent='No custom commands yet.';return}
-items.forEach(c=>{const div=document.createElement('div');div.className='item';const title=document.createElement('strong');title.textContent='/'+c.name+' — '+c.description;const type=document.createElement('div');type.className='muted';type.textContent='Type: '+c.type;const edit=document.createElement('button');edit.textContent='Edit';edit.onclick=()=>{ $('name').value=c.name;$('description').value=c.description;$('type').value=c.type;$('response').value=c.response||'';$('code').value=c.code||'';toggleType();window.scrollTo({top:0,behavior:'smooth'})};const del=document.createElement('button');del.textContent='Delete';del.className='danger';del.onclick=async()=>{if(!confirm('Delete /'+c.name+'?'))return;try{await api('/api/commands/'+encodeURIComponent(c.name),{method:'DELETE'});await loadStatus()}catch(e){alert(e.message)}};div.append(title,type,edit,del);$('commands').append(div)})}
-async function saveCommand(){try{const type=$('type').value;const body={name:$('name').value.trim(),description:$('description').value.trim(),type,response:$('response').value,code:$('code').value};const d=await api('/api/commands',{method:'POST',body:JSON.stringify(body)});$('message').textContent=d.message;await loadStatus()}catch(e){$('message').textContent=e.message}}
-</script></body></html>`;
+
+<div id="overview" class="card">
+<h2>Overview</h2>
+<div class="grid">
+<div class="stat">Bot: <b id="bot">Not connected</b></div>
+<div class="stat">Servers: <b id="guildCount">—</b></div>
+<div class="stat">Custom commands: <b id="commandCount">—</b></div>
+</div>
+</div>
+
+<div class="card">
+<h2>Create / Edit Custom Command</h2>
+
+<div class="row">
+<div>
+<label>Command name (lowercase)</label>
+<input id="name" placeholder="hello">
+</div>
+
+<div>
+<label>Description</label>
+<input id="description" maxlength="100" placeholder="Say hello">
+</div>
+</div>
+
+<label>Command type</label>
+
+<select id="type" onchange="toggleType()">
+<option value="response">Ready-made response</option>
+<option value="code">Custom JavaScript code</option>
+</select>
+
+<div id="responseBox">
+<label>Reply text</label>
+<textarea id="response" placeholder="Hello from Fortex!"></textarea>
+</div>
+
+<div id="codeBox" style="display:none">
+<label>JavaScript handler body</label>
+<textarea id="code" placeholder='return "Hello " + input.user + "!";'></textarea>
+
+<small>
+Available: input.user, input.userId, input.text, input.guildId, input.channelId.
+Code must return a string. Custom JavaScript is risky: only use code you wrote and keep this dashboard private.
+</small>
+</div>
+
+<button onclick="saveCommand()">Save & Register Command</button>
+<span id="message" class="muted"></span>
+</div>
+
+<div class="card">
+<h2>Built-in commands</h2>
+<p>
+/ask /ban /unban /kick /timeout /untimeout /purge /userinfo /serverinfo /ping /help
+</p>
+<p class="tiny">
+Moderation commands require the matching Discord permissions.
+The bot also needs the matching permissions and role position.
+</p>
+</div>
+
+<div class="card">
+<h2>Custom commands</h2>
+<div id="commands" class="muted">Connect to load commands.</div>
+</div>
+
+<div class="card">
+<h2>Connected Discord servers</h2>
+<button onclick="loadGuilds()">Refresh servers</button>
+<div id="guilds" class="muted">Connect to load servers.</div>
+</div>
+
+<div class="card">
+<h2>Activity & execution logs</h2>
+<button onclick="loadLogs()">Refresh logs</button>
+<div id="logs" class="muted">Connect to load logs.</div>
+</div>
+
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function headers() {
+  return {
+    'Content-Type': 'application/json',
+    'x-dashboard-password': $('password').value
+  };
+}
+
+async function api(url, options = {}) {
+  const r = await fetch(url, {
+    ...options,
+    headers: {
+      ...headers(),
+      ...(options.headers || {})
+    }
+  });
+
+  const d = await r.json();
+
+  if (!r.ok) throw new Error(d.error || 'Request failed');
+
+  return d;
+}
+
+function toggleType() {
+  const code = $('type').value === 'code';
+
+  $('codeBox').style.display = code ? 'block' : 'none';
+  $('responseBox').style.display = code ? 'none' : 'block';
+}
+
+async function connect() {
+  try {
+    const d = await api('/api/status');
+
+    $('status').textContent = 'Connected';
+    $('status').className = 'status good';
+
+    $('bot').textContent = d.botReady
+      ? 'Online as ' + d.botTag
+      : 'Starting / offline';
+
+    $('guildCount').textContent = d.guildCount;
+    $('commandCount').textContent = d.commands.length;
+
+    renderCommands(d.commands);
+
+    await Promise.all([
+      loadGuilds(),
+      loadLogs()
+    ]);
+
+  } catch (e) {
+    $('status').textContent = e.message;
+    $('status').className = 'status bad';
+  }
+}
+
+function renderCommands(items) {
+  $('commands').innerHTML = '';
+
+  if (!items.length) {
+    $('commands').textContent = 'No custom commands yet.';
+    return;
+  }
+
+  items.forEach(c => {
+    const div = document.createElement('div');
+    div.className = 'item';
+
+    const title = document.createElement('strong');
+    title.textContent = '/' + c.name + ' — ' + c.description;
+
+    const type = document.createElement('div');
+    type.className = 'muted';
+
+    type.textContent = 'Type: ' + c.type +
+      (c.updatedAt
+        ? ' | Updated: ' + new Date(c.updatedAt).toLocaleString()
+        : '');
+
+    div.append(title, type);
+
+    if (c.type === 'code') {
+      const pre = document.createElement('pre');
+      pre.textContent = c.code || '';
+      div.append(pre);
+    }
+
+    const edit = document.createElement('button');
+    edit.textContent = 'Edit';
+
+    edit.onclick = () => {
+      $('name').value = c.name;
+      $('description').value = c.description;
+      $('type').value = c.type;
+      $('response').value = c.response || '';
+      $('code').value = c.code || '';
+
+      toggleType();
+
+      window.scrollTo({
+        top: 0,
+        behavior: 'smooth'
+      });
+    };
+
+    const del = document.createElement('button');
+    del.textContent = 'Delete';
+    del.className = 'danger';
+
+    del.onclick = async () => {
+      if (!confirm('Delete /' + c.name + '?')) return;
+
+      try {
+        await api('/api/commands/' + encodeURIComponent(c.name), {
+          method: 'DELETE'
+        });
+
+        await connect();
+
+      } catch (e) {
+        alert(e.message);
+      }
+    };
+
+    div.append(edit, del);
+    $('commands').append(div);
+  });
+}
+
+async function saveCommand() {
+  try {
+    const type = $('type').value;
+
+    const body = {
+      name: $('name').value.trim(),
+      description: $('description').value.trim(),
+      type,
+      response: $('response').value,
+      code: $('code').value
+    };
+
+    const d = await api('/api/commands', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    });
+
+    $('message').textContent = d.message;
+
+    await connect();
+
+  } catch (e) {
+    $('message').textContent = e.message;
+  }
+}
+
+async function loadGuilds() {
+  try {
+    const d = await api('/api/guilds');
+
+    $('guilds').innerHTML = '';
+
+    if (!d.guilds.length) {
+      $('guilds').textContent = 'Bot is not in any servers.';
+      return;
+    }
+
+    d.guilds.forEach(g => {
+      const div = document.createElement('div');
+      div.className = 'item';
+
+      const b = document.createElement('b');
+      b.textContent = g.name;
+
+      const p = document.createElement('div');
+      p.className = 'muted';
+
+      p.textContent =
+        'ID: ' + g.id +
+        ' | Members: ' + (g.memberCount ?? 'Unknown') +
+        ' | Owner ID: ' + g.ownerId;
+
+      div.append(b, p);
+      $('guilds').append(div);
+    });
+
+  } catch (e) {
+    $('guilds').textContent = e.message;
+  }
+}
+
+async function loadLogs() {
+  try {
+    const d = await api('/api/logs');
+
+    $('logs').innerHTML = '';
+
+    if (!d.logs.length) {
+      $('logs').textContent = 'No activity yet.';
+      return;
+    }
+
+    d.logs.forEach(l => {
+      const div = document.createElement('div');
+      div.className = 'item';
+
+      const head = document.createElement('b');
+
+      head.textContent =
+        (l.status || 'info').toUpperCase() +
+        ' — ' +
+        (l.action || l.command || l.kind || 'event');
+
+      const meta = document.createElement('div');
+      meta.className = 'muted';
+
+      meta.textContent =
+        new Date(l.time).toLocaleString() +
+        ' | User: ' + (l.user || 'system/dashboard') +
+        ' | Server: ' + (l.guild || '—') +
+        ' (' + (l.guildId || '—') + ')';
+
+      div.append(head, meta);
+
+      if (l.command) {
+        const c = document.createElement('div');
+        c.textContent = 'Command: /' + l.command;
+        div.append(c);
+      }
+
+      if (l.target || l.targetId) {
+        const t = document.createElement('div');
+        t.textContent = 'Target: ' + (l.target || l.targetId);
+        div.append(t);
+      }
+
+      if (l.reason) {
+        const r = document.createElement('div');
+        r.textContent = 'Reason: ' + l.reason;
+        div.append(r);
+      }
+
+      if (l.code) {
+        const pre = document.createElement('pre');
+        pre.textContent = 'Code executed:\n' + l.code;
+        div.append(pre);
+      }
+
+      if (l.result) {
+        const pre = document.createElement('pre');
+        pre.textContent = 'Result: ' + l.result;
+        div.append(pre);
+      }
+
+      if (l.error) {
+        const er = document.createElement('div');
+        er.className = 'bad';
+        er.textContent = 'Error: ' + l.error;
+        div.append(er);
+      }
+
+      $('logs').append(div);
+    });
+
+  } catch (e) {
+    $('logs').textContent = e.message;
+  }
+}
+</script>
+</body>
+</html>`;
